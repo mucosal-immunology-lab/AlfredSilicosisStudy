@@ -29,6 +29,8 @@ This repository contains the relevant code for the manuscript:
     - [Mapping human signatures to mouse scRNA-seq](#mapping-human-signatures-to-mouse-scrna-seq)
     - [Assessment of disease-relevant cell types via Augur](#assessment-of-disease-relevant-cell-types-via-augur)
     - [Upstream regulator analysis (NicheNet)](#upstream-regulator-analysis-nichenet)
+      - [Reformatting of the CellChat database](#reformatting-of-the-cellchat-database)
+      - [NicheNet for mouse macrophage populations](#nichenet-for-mouse-macrophage-populations)
 
 
 ## Single-cell RNA sequencing
@@ -528,7 +530,7 @@ We used the Seurat `FindMarkers` function to identify differential genes between
 
 ```R
 # Retrieve mouse epithelial cell data
-srat_epi <- readRDS(here('input', '04_CleanData', 'srat_mouse_epithelium.rds'))
+srat_epi <- readRDS(here('output', '04_CleanData', 'srat_mouse_epithelium.rds'))
 Idents(srat_epi) <- 'annotation_specific'
 
 # Subset for AT2 cells, and set identities to disease group
@@ -739,14 +741,14 @@ saveRDS(clusPat, here('output', '05_Slingshot', 'cluster_expr_patterns_pam.rds')
 
 We can incorporate the convenient data structure from the `clusterExpressionPatterns` function output above, and cluster using a Seurat-based approach to identify genes with similar expression patterns over pseudotime for each trajectory.
 
-To avoid repetition, we show below an example using the trajectory from MLM to SPP1-hi MLM. The same approach was used for IL1B-hi MLM.
+To avoid repetition, we show below an example using the trajectory from MLM to SPP1-hi MLM. The same approach was used for IL1B-hi MLM, and in mouse myeloid trajectories.
 
 ```R
 # Recover negative binomial GAM fitted SCE
 sce_mono <- readRDS(here('output', '05_Slingshot', 'sce_mono_fitGAM.rds'))
 
 # Recover significant GAM results for each lineage
-assoRes_lin <- readRDS(here('output', '5_Slingshot', 'assoRes_lineage.rds'))
+assoRes_lin <- readRDS(here('output', '05_Slingshot', 'assoRes_lineage.rds'))
 sig_genes <- assoRes_lin %>%
   filter(p_adj < 1e-10) %>%
   pull(gene) %>%
@@ -795,6 +797,21 @@ clustered_exp_traj <- ggplot(spp1_plot_data, aes(x = pseudotime, y = value, grou
        x = 'Pseudotime',
        y = 'Scaled Relative Expression') +
   theme_pubr(base_size = 8)
+
+# Prepare trajectory data and save to excel
+spp1_sig_genes_df <- data.frame(spp1_sig_genes) %>%
+  arrange(desc(meanLogFC)) %>%
+  left_join(spp1_plot_data, by = 'gene') %>%
+  filter(!is.na(Cluster)) %>%
+  group_by(Cluster) %>%
+  group_split()
+spp1_sig_genes_df <- foreach(i = seq_along(spp1_sig_genes_df)) %do% {
+  data.frame(spp1_sig_genes_df[[i]])
+}
+names(spp1_sig_genes_df) <- foreach(i = seq_along(spp1_sig_genes_df), .combine = 'c') %do% {
+  spp1_sig_genes_df[[i]]$Cluster[1]
+}
+write.xlsx(spp1_sig_genes_df, here('output', '05_Slingshot', 'spp1_trajectory_gene_patterns.xlsx'))
 ```
 
 #### Heatmap of expression patterns
@@ -859,7 +876,7 @@ To map human cell cluster signatures to the mouse data, we took advantage of Seu
 
 ```R
 # Retrieve mouse myeloid data
-srat_myeloid <- readRDS(here('input', '04_CleanData', 'srat_mouse_myeloid.rds'))
+srat_myeloid <- readRDS(here('output', '04_CleanData', 'srat_mouse_myeloid.rds'))
 Idents(srat_myeloid) <- 'annotation_specific'
 keep <- c('cDC1', 'cDC2', 'cMono', 'IM', 'Mature DC', 'MoAM', 'ncMono', 'pDC')
 srat_myeloid_sub <- subset(srat_myeloid, annotation_specific %in% keep)
@@ -901,8 +918,379 @@ srat_human_marker_plots <- foreach(i = c('Cluster1', 'Cluster2', 'Cluster3')) %d
 
 ### Assessment of disease-relevant cell types via Augur
 
-*To write...*
+For the mouse scRNA-seq datasets, Augur was used to delineate and prioritise cell populations associated with silicosis in the global scRNA-seq dataset. This package builds a classifier for each population to distinguish disease groups based on transcriptiona profiles, generating an AUC score that reflects the scale of differences between conditions.
+
+To ensure coherent biological comparisons, we consolidated related subclusters prior to analysis, particularly where certain clusters were represented only in one disease condition, e.g. macrophage and fibroblast populations.
+
+```R
+# Load the Augur package
+library(Augur)
+
+# Retrieve full mouse data
+srat <- readRDS(here('output', '04_CleanData', 'srat_mouse.rds'))
+Idents(srat) <- 'annotation_specific'
+
+# Remove proliferating cells
+`%notin%` <- Negate(`%in%`)
+srat <- subset(srat, subset = annotation_specific %notin% c("Proliferating B cells","Proliferating T cells","Proliferating Mac/DC","Proliferating Vascular"))
+
+# Identify cell types with less than 100 cells per condition
+drop <- table(srat$annotation_specific, srat$disease) %>% 
+  as.data.frame() %>% 
+  dplyr::filter(Freq < 100) %>% 
+  dplyr::pull(Var1) %>% 
+  unique() %>% 
+  as.character() # produces character vector of rare cell types
+
+# Merge specific annotations for macrophages and fibroblasts together
+# for use within Augur calculations
+srat$annotation_specific <- ifelse(as.character(srat$annotation_specific) %in% c('MLM', 'Alveolar macrophage'), 'Macrophage', srat$annotation_specific)
+srat$annotation_specific <- ifelse(as.character(srat$annotation_specific) %in% c('Alveolar fibroblast', 'Pi16+ adventitial fibroblast', 'Adh7+ adventitial fibroblast', 'Sfrp1+ fibroblast', 'Spp1+ fibroblast'), 'Fibroblast', srat$annotation_specific)
+srat$annotation_specific <- factor(srat$annotation_specific)
+
+# Remove cells belonging to rare cell types identified above
+srat <- subset(srat, subset = annotation_specific %notin% drop)
+srat$annotation_specific <- droplevels(srat$annotation_specific)
+
+# Set up labels for downsampling
+srat$sub <- paste0(srat$disease, "_", srat$annotation_specific)
+Idents(srat) <- "sub"
+set.seed(2025)
+srat_sub <- subset(x = srat, downsample = 500)
+srat_sub <- DietSeurat(srat_sub, assays = "SCT")
+
+# Calculate Augur and save data to disk
+augur_results <- calculate_auc(srat_sub, 
+                               cell_type_col = "annotation_specific",
+                               label_col = "disease",
+                               n_threads = 1)
+
+saveRDS(augur_results, here('output', '06_Augur', 'augur_results_mouse.rds'))
+```
+
+From there, a simple bar plot can be produced showing the effectiveness for each annotated population to distinguish between disease groups.
+
+```R
+# Recover Augur results
+augur_results <- readRDS(here('output', '06_Augur', 'augur_results_mouse.rds'))
+
+# Prepare results for plotting
+augur_plot_df <- augur_results$AUC %>%
+  arrange(auc) %>%
+  mutate(cell_type = factor(cell_type, levels = cell_type))
+
+# Plot results
+augur_res_plot <- ggplot(augur_plot_df, aes(x = auc, y = cell_type)) +
+  geom_col(fill = 'grey70') +
+  theme_pubr(base_size = 8) +
+  xlim(0.5, 0.95)
+```
 
 ### Upstream regulator analysis (NicheNet)
 
-*To write...*
+NicheNet, combined with the CellChat ligand-receptor database, was used to assess inferred cell-cell interactions for their potential to regulate the induction of silicosis-specific cell states.
+
+#### Reformatting of the CellChat database
+
+Firstly, the CellChat ligand-receptor database required reformatting and the separation of complexes for use within the context of NicheNet.
+
+```R
+# Load LIANA package
+library(liana)
+
+# Load the CellChat database
+cellchat_db <- CellChat::CellChatDB.mouse
+DB <- cellchat_db$interaction
+DB$Source <- 'Original'
+complexes <- cellchat_db$complex
+
+# Separate receptors
+DB_Rec <- DB[str_detect(DB$receptor, "_") | str_detect(DB$receptor, "complex"),]
+DB_Rec$receptor <- DB_Rec$receptor.symbol %>% str_replace_all(., ", ", "_")
+DB_Rec <- decomplexify(DB_Rec, columns = c("ligand", "receptor"))
+DB_Rec$Duplicate <- paste0(DB_Rec$ligand, "_", DB_Rec$receptor)
+DB_Rec <- DB_Rec[!duplicated(DB_Rec$Duplicate),]
+DB_Rec$receptor.symbol <- DB_Rec$receptor
+DB_Rec$interaction_name_2 <- paste0(DB_Rec$ligand, " - (", DB_Rec$receptor, ")")
+DB_Rec$interaction_name <- paste0(DB_Rec$ligand, "_", DB_Rec$receptor) %>% str_to_upper()
+DB_Rec$Source <- "Mod_Rec"
+DB_Rec <- DB_Rec[,colnames(DB),]
+
+# Separate ligands
+DB_Lig <- DB[str_detect(DB$ligand, "_") | str_detect(DB$ligand, "complex"),]
+DB_Lig$ligand <- DB_Lig$ligand.symbol %>% str_replace_all(., ", ", "_")
+DB_Lig <- decomplexify(DB_Lig, columns = c("ligand", "receptor"))
+DB_Lig$Duplicate <- paste0(DB_Lig$ligand, "_", DB_Lig$receptor)
+DB_Lig <- DB_Lig[!duplicated(DB_Lig$Duplicate),]
+DB_Lig$ligand.symbol <- DB_Lig$ligand
+DB_Lig$interaction_name_2 <- paste0(DB_Lig$ligand, " - (", DB_Lig$receptor, ")")
+DB_Lig$interaction_name <- paste0(DB_Lig$ligand, "_", DB_Lig$receptor) %>% str_to_upper()
+DB_Lig$Source <- "Mod_Rec"
+DB_Lig <- DB_Lig[,colnames(DB),]
+
+# Combine separated elements and remove duplicates
+DB_Sep <- rbind(DB, DB_Rec, DB_Lig)
+DB_Sep <- DB_Sep[!duplicated(DB_Sep$interaction_name),] %>% remove_rownames()
+rownames(DB_Sep) <- DB_Sep$interaction_name
+
+DB_Sep$Complex <- paste0(DB_Sep$ligand.symbol, "_", DB_Sep$receptor.symbol)
+```
+
+#### NicheNet for mouse macrophage populations
+
+```R
+# Load NicheNet
+library(nichenetr)
+
+# Load in the genes from Slingshot trajectories for use
+# as signatures to interrogate upstream regulating ligands
+clusters_gam <- read_excel_allsheets(here('output', '05_Slingshot', 'MLM_mouse_trajectory_gene_patterns.xlsx'))
+clusters_gam <- do.call('rbind', clusters_gam) # convert from list format
+clusters_gam <- case_match(clusters_gam$Cluster,
+                           'Decrease' ~ 'Cluster 1',
+                           'Inverse U-curve' ~ 'Cluster 2', # IL1B-hi MLM
+                           'Increase' ~ 'Cluster 3', # SPP1-hi MLM
+                           'Late Increase' ~ 'Cluster 4')
+clusters_gam <- dplyr::rename(clusters_gam, 'Plot_Cluster' = 'Cluster')
+
+# Retrieve mouse myeloid data
+srat_myeloid <- readRDS(here('output', '04_CleanData', 'srat_mouse_myeloid.rds'))
+Idents(srat_myeloid) <- 'annotation_specific'
+
+# Remove proliferating cells
+`%notin%` <- Negate(`%in%`)
+srat_myeloid <- subset(srat_myeloid, subset = annotation_specific %notin% 'Proliferating Mac/DC')
+
+# Define comparison clusters
+srat_myeloid$Compare_Clust <- ifelse(srat_myeloid$SCT_snn_res.1 == 5, "IL1B-hi MLM",
+                                     ifelse(srat_myeloid$SCT_snn_res.1 == 1, "SPP1-hi MLM", 
+                                            as.character(srat_myeloid$annotation_specific)))
+srat_myeloid$Compare_Clust <- factor(srat_myeloid$Compare_Clust)
+Idents(srat_myeloid) <- "annotation_specific"
+
+# Load full dataset to define all senders and expression parameters
+# Retrieve full mouse data
+srat <- readRDS(here('output', '04_CleanData', 'srat_mouse.rds'))
+Idents(srat) <- 'annotation_specific'
+
+# Remove proliferating cells
+srat <- subset(srat, subset = annotation_specific %notin% c("Proliferating B cells","Proliferating T cells","Proliferating Mac/DC","Proliferating Vascular"))
+srat$annotation_specific <- droplevels(srat$annotation_specific)
+
+# Subset myeloid Seurat to silicosis only to define silica-specific parameters
+srat_myeloid_silicosis <- subset(srat_myeloid, subset = disease = 'Silicosis')
+Idents(srat_myeloid_silicosis) <- "Compare_Clust"
+
+# Remove cells without 100 cells across conditions to minimise bias
+drop <- table(srat$annotation_specific, srat$disease) %>% 
+  as.data.frame() %>% 
+  dplyr::filter(Freq < 100) %>% 
+  dplyr::pull(Var1) %>% 
+  unique() %>% 
+  as.character()
+drop <- drop[drop %notin% c("MLM")]
+
+# Subset full Seurat to silicosis only as per above
+srat_silicosis <- subset(srat, subset = disease = 'Silicosis')
+Idents(srat_silicosis) <- 'annotation_specific'
+srat_silicosis <- subset(srat_silicosis, subset = annotation_specific %notin% drop)
+srat_silicosis$annotation_specific <- droplevels(srat_silicosis$annotation_specific)
+
+# Get a vector of cell types remaining
+cell_types <- srat_silicosis$annotation_specific %>% droplevels() %>% levels()
+
+# Load Databases:
+## Original sources:
+# lr_network <- readRDS(url("https://zenodo.org/record/7074291/files/lr_network_mouse_21122021.rds"))
+# ligand_target_matrix <- readRDS(url("https://zenodo.org/record/7074291/files/ligand_target_matrix_nsga2r_final_mouse.rds"))
+# weighted_networks <- readRDS(url("https://zenodo.org/record/7074291/files/weighted_networks_nsga2r_final_mouse.rds"))
+lr_network <- readRDS(here('input', '02_NicheNet', 'mouse_lr_network.rds'))
+ligand_target_matrix <- readRDS(here('input', '02_NicheNet', 'ligand_target_matrix.rds'))
+weighted_networks <- readRDS(here('input', '02_NicheNet', 'weighted_networks.rds'))
+
+lr_network <- lr_network %>% distinct(from, to)
+
+### GAM Cluster 2 + 3 - Upstream Ligands - Cluster 3 results used in manuscript (relevant to Spp1 signature)
+
+# Ligand activities ####
+ligand_act <- list()
+for (i in c("Cluster 2","Cluster 3")) {
+  message(i)    
+  # Look at MLMs:
+  receiver = "MLM"
+  # Define Senders (consider all):
+  sender_celltypes <- cell_types[cell_types %notin% receiver]
+  
+  # Define Receiver: ####
+  if (i == "Cluster 2") { # Cluster 2 (IL1B-hi MLM):
+    expressed_genes_receiver <- union(get_expressed_genes("IL1B-hi MLM", srat_myeloid_silicosis, pct = 0.1), 
+                                      clusters_gam[clusters_gam$Plot_Cluster == "Cluster 2",]$gene) %>% unique()
+  } else { # Cluster 3 (SPP1-hi MLM):
+    expressed_genes_receiver <- union(get_expressed_genes(receiver, srat_silicosis, pct = 0.1), 
+                                      clusters_gam[clusters_gam$Plot_Cluster %notin% c("Cluster 1","Cluster 2"),]$gene) %>% unique()
+  } 
+  
+  all_receptors <- unique(lr_network$to)  
+  expressed_receptors <- intersect(all_receptors, expressed_genes_receiver)
+  potential_ligands <- lr_network %>% filter(to %in% expressed_receptors) %>% pull(from) %>% unique()
+  
+  # Use lapply to get the expressed genes of every sender cell type separately here ####
+  list_expressed_genes_sender <- sender_celltypes %>% unique() %>% lapply(get_expressed_genes, srat_silicosis, 0.1)
+  expressed_genes_sender <- list_expressed_genes_sender %>% unlist() %>% unique()
+  potential_ligands_focused <- intersect(potential_ligands, expressed_genes_sender) 
+  
+  # And receiver ####
+  if (i == "Cluster 2") { # Cluster 2 (IL1B-hi MLM):
+    seurat_obj_receiver <- subset(srat_myeloid_silicosis, idents = "IL1B-hi MLM")
+  } else { # Cluster 3 (SPP1-hi MLM):
+    seurat_obj_receiver <- subset(srat_silicosis, idents = receiver)
+  }
+  
+  # Background genes
+  background_expressed_genes <- expressed_genes_receiver %>% .[. %in% rownames(ligand_target_matrix)]
+  
+  # Define geneset: ####
+  
+  geneset_oi <- clusters_gam[clusters_gam$Plot_Cluster == i,]$gene %>% unique()
+  geneset_oi <- geneset_oi %>% .[. %in% rownames(ligand_target_matrix)]
+  
+  # ligand activity ####
+  ligand_activities <- predict_ligand_activities(geneset = geneset_oi,
+                                                 background_expressed_genes = background_expressed_genes,
+                                                 ligand_target_matrix = ligand_target_matrix,
+                                                 potential_ligands = potential_ligands_focused)
+  ligand_activities <- ligand_activities %>% arrange(-aupr_corrected) %>% dplyr::mutate(rank = rank(dplyr::desc(aupr_corrected)))
+  ligand_act[[paste0(i)]] <- ligand_activities
+}
+saveRDS(ligand_act, here('output', '07_NicheNet', 'Mac_GAM_C2_C3_ligand_act.rds'))
+
+# DE Expression Priority ####
+
+# Prioritise ligands further based on case-control DE analysis of ligand receptors
+ligand_act <- readRDS(here('output', '07_NicheNet', 'Mac_GAM_C2_C3_ligand_act.rds'))
+
+srat_full <- srat
+srat_full$annotation_specific <- ifelse(as.character(srat_full$annotation_specific) %in% c('MLM', 'Alveolar macrophage'), 'Macrophage', srat_full$annotation_specific)
+srat_full$annotation_specific <- factor(srat_full$annotation_specific)
+
+drop <- table(srat_full$annotation_specific, srat_full$disease) %>% 
+  as.data.frame() %>% 
+  dplyr::filter(Freq < 100) %>% 
+  dplyr::pull(Var1) %>% 
+  unique() %>% 
+  as.character()
+
+srat_full <- subset(srat_full, subset = annotation_specific %notin% drop)
+srat_full$annotation_specific <- droplevels(srat_full$annotation_specific)
+
+# Define senders
+list_expressed_genes_sender <- sender_celltypes %>% 
+  unique() %>% 
+  lapply(get_expressed_genes, srat_silicosis, 0.1)
+expressed_genes_sender <- list_expressed_genes_sender %>% unlist() %>% unique()
+
+# Generate information tables - calculations to prioritise ligands based on case-control analysis
+prior_list <- list()
+for (i in c("Cluster 2", "Cluster 3")) {
+  # Focus on MLMs
+  receiver = "MLM"
+  # Define Receiver: ####
+  if (i == "Cluster 2") { # Cluster 2 (IL1B-hi MLM):
+    expressed_genes_receiver <- union(get_expressed_genes("IL1B-hi MLM", srat_myeloid_silicosis, pct = 0.1), 
+                                      clusters_gam[clusters_gam$Plot_Cluster == "Cluster 2",]$gene) %>% unique()
+  } else { # Cluster 3 (SPP1-hi MLM):
+    expressed_genes_receiver <- union(get_expressed_genes(receiver, srat_silicosis, pct = 0.1), 
+                                      clusters_gam[clusters_gam$Plot_Cluster %notin% c("Cluster 1", "Cluster 2"),]$gene) %>% unique()
+  } 
+  
+  all_ligands <- unique(lr_network$from)
+  all_receptors <- unique(lr_network$to)
+  
+  expressed_ligands <- intersect(all_ligands, expressed_genes_sender)
+  expressed_receptors <- intersect(all_receptors, expressed_genes_receiver)
+  
+  lr_network_filtered <-  lr_network %>% filter(from %in% expressed_ligands & to %in% expressed_receptors)
+  
+  sender_celltypes = srat_full$Manual_Anno_Lvl3 %>% unique() %>% as.character()
+  receiver = "Macrophage" # harmonised label to allow comparison to closest logical neighbour
+  
+  info_tables <- generate_info_tables(srat_full,
+                                      celltype_colname = "annotation_specific",
+                                      senders_oi = sender_celltypes,
+                                      receivers_oi = receiver,
+                                      lr_network = lr_network_filtered,
+                                      condition_colname = "disease",
+                                      condition_oi = "Silicosis",
+                                      condition_reference = "Healthy",
+                                      scenario = "case_control")
+  
+  prior_table <- generate_prioritization_tables(info_tables$sender_receiver_info,
+                                                info_tables$sender_receiver_de,
+                                                ligand_activities,
+                                                info_tables$lr_condition_de,
+                                                scenario = "case_control")
+  prior_list[[paste0(i)]] <- prior_table
+}
+saveRDS(prior_list, here('output', '07_NicheNet', 'Mac_top_filtered_ligands_priors_table.rds'))
+
+# Recover priors list
+prior_list <- readRDS(here('output', '07_NicheNet', 'Mac_top_filtered_ligands_priors_table.rds'))
+
+# Append additional information for later filtering
+prior_list_sub <- list()
+for (i in c("Cluster 2", "Cluster 3")) {
+  
+  geneset_oi <- clusters_gam[clusters_gam$Plot_Cluster == i,]$gene %>% unique()
+  geneset_oi <- geneset_oi %>% .[. %in% rownames(ligand_target_matrix)]
+  
+  ligand_activities <- ligand_act[[paste0(i)]]
+  best_upstream_ligands <- ligand_activities %>% top_n(nrow(.), aupr_corrected) %>% arrange(-aupr_corrected) %>% pull(test_ligand)
+  
+  active_ligand_target_links_df <- best_upstream_ligands %>%
+    lapply(get_weighted_ligand_target_links,
+           geneset = geneset_oi,
+           ligand_target_matrix = ligand_target_matrix,
+           n = 250) %>%
+    bind_rows() %>% drop_na()
+  
+  active_ligand_target_links <- prepare_ligand_target_visualization(
+    ligand_target_df = active_ligand_target_links_df,
+    ligand_target_matrix = ligand_target_matrix,
+    cutoff = 0.25) 
+  
+  best_upstream_ligands2 <- colnames(active_ligand_target_links)[which((1-as.numeric(colSums(as.data.frame(active_ligand_target_links) == 0)/nrow(active_ligand_target_links))) > 0.25)]
+  DB <- CellChat::CellChatDB.mouse$interaction
+  DB_lig <- str_split(DB$ligand.symbol, ", ") %>% unlist() %>% unique()
+  best_upstream_ligands2 <- best_upstream_ligands2[best_upstream_ligands2 %in% DB_lig]
+  
+  prior_table <- prior_list[[paste0(i)]]
+  prior_table$Top_Ligand <- ifelse(prior_table$ligand %in% best_upstream_ligands2, "Yes", "No")
+  prior_table$Complex <- paste0(prior_table$ligand, "_", prior_table$receptor)  
+  prior_table$Feasible_LR <- ifelse(prior_table$Complex %in% DB_Sep$Complex, "Yes", "No")
+  prior_table$comm_type <- DB_Sep$annotation[match(prior_table$Complex, DB_Sep$Complex)]
+  
+  prior_list_sub[[paste0(i)]] <- prior_table
+}
+
+# Plot Top Ligands (LR pairs) + Circos ####
+circos_plots <- list()
+for (i in c("Cluster 2", "Cluster 3")) {
+  
+  ligand_act <- readRDS(here('output', '07_NicheNet', 'Mac_GAM_C2_C3_ligand_act.rds'))
+  ligand_act2 <- ligand_act[[paste0(i)]]
+  
+  range01 <- function(x){(x-min(x))/(max(x)-min(x))}
+  ligand_act2$activity01 <- 1-range01(ligand_act2$aupr_corrected)
+  
+  prior_table <- prior_list_sub[[paste0(i)]]
+  prior_table$aupr_cor <- ligand_act2$activity01[match(prior_table$ligand,ligand_act2$test_ligand)]
+  prior_table2 <- prior_table[,c("sender","receiver","ligand","receptor","lfc_ligand","lfc_receptor","ligand_receptor_lfc_avg","activity","rank","prioritization_score","prioritization_rank","Top_Ligand","Complex","Feasible_LR","aupr_cor","comm_type")]
+  
+  Circos_Data <- prior_table[c(1:1000),] %>% dplyr::filter(Top_Ligand == "Yes" & Feasible_LR == "Yes") %>% 
+    dplyr::filter(lfc_ligand > 1 #& lfc_receptor > 0
+    ) %>% dplyr::filter(ligand_receptor_lfc_avg > 0) %>% dplyr::filter(comm_type == "Secreted Signaling") %>% dplyr::filter(pct_expressed_sender > 0.1)
+  
+  circos_plot <- make_circos_lr(Circos_Data, transparency = Circos_Data$aupr_cor, scale = F, separate_legend = T)
+  circos_plots[[i]] <- circos_plot
+}
+```
