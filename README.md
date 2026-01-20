@@ -31,6 +31,7 @@ This repository contains the relevant code for the manuscript:
     - [Upstream regulator analysis (NicheNet)](#upstream-regulator-analysis-nichenet)
       - [Reformatting of the CellChat database](#reformatting-of-the-cellchat-database)
       - [NicheNet for mouse macrophage populations](#nichenet-for-mouse-macrophage-populations)
+      - [NicheNet for mouse stromal populations](#nichenet-for-mouse-stromal-populations)
 
 
 ## Single-cell RNA sequencing
@@ -1068,8 +1069,7 @@ srat_myeloid$Compare_Clust <- ifelse(srat_myeloid$SCT_snn_res.1 == 5, "IL1B-hi M
 srat_myeloid$Compare_Clust <- factor(srat_myeloid$Compare_Clust)
 Idents(srat_myeloid) <- "annotation_specific"
 
-# Load full dataset to define all senders and expression parameters
-# Retrieve full mouse data
+# Load full mouse dataset to define all senders and expression parameters
 srat <- readRDS(here('output', '04_CleanData', 'srat_mouse.rds'))
 Idents(srat) <- 'annotation_specific'
 
@@ -1293,4 +1293,355 @@ for (i in c("Cluster 2", "Cluster 3")) {
   circos_plot <- make_circos_lr(Circos_Data, transparency = Circos_Data$aupr_cor, scale = F, separate_legend = T)
   circos_plots[[i]] <- circos_plot
 }
+```
+
+#### NicheNet for mouse stromal populations
+
+```R
+
+# NicheNetR
+
+## SetUp
+
+#Load full dataset, fix labels where missing by taking upper annotation
+Merged <- readRDS("./Processed_Data/Merged_Final.rds")
+Merged$Manual_Anno_Lvl2 <- ifelse(is.na(Merged$Manual_Anno_Lvl2), as.character(Merged$Manual_Anno_Lvl1), as.character(Merged$Manual_Anno_Lvl2))
+Merged$Manual_Anno_Lvl3 <- ifelse(is.na(Merged$Manual_Anno_Lvl3), as.character(Merged$Manual_Anno_Lvl2), as.character(Merged$Manual_Anno_Lvl3))
+Merged$Manual_Anno_Lvl4 <- ifelse(is.na(Merged$Manual_Anno_Lvl4), as.character(Merged$Manual_Anno_Lvl3), as.character(Merged$Manual_Anno_Lvl4))
+
+Merged$Manual_Anno_Lvl2 <- factor(Merged$Manual_Anno_Lvl2)
+Merged$Manual_Anno_Lvl3 <- factor(Merged$Manual_Anno_Lvl3)
+Merged$Manual_Anno_Lvl4 <- factor(Merged$Manual_Anno_Lvl4)
+
+#Remove proliferating cells
+`%notin%` <- Negate(`%in%`)
+Merged <- subset(Merged, subset = Manual_Anno_Lvl3 %notin% c("Prolif. B","Prolif. T","Prolif. Mac/DC","Prolif. Vasc."))
+Merged$Manual_Anno_Lvl3 <- droplevels(Merged$Manual_Anno_Lvl3)
+
+#Harmonise cells
+Merged$Manual_Anno_Lvl3 <- ifelse(as.character(Merged$Manual_Anno_Lvl3) == "MoAM","TRAM", as.character(Merged$Manual_Anno_Lvl3))
+Merged$Manual_Anno_Lvl3 <- factor(Merged$Manual_Anno_Lvl3)
+#Remove cells not shared across both conditions
+Merged <- subset(Merged, subset = Manual_Anno_Lvl3 %notin% c("pDC","Peribr. Fibr.","Plasma Cells","Mature DC"))
+Merged$Manual_Anno_Lvl3 <- droplevels(Merged$Manual_Anno_Lvl3)
+
+#Get silica only object
+seuratObj_Full <- Merged
+seuratObj <- subset(Merged, subset = Group == "Silica")
+
+# Get genesets to use as signatures for upstream regulator prioritisation
+AT2_DEGs <- read_excel_allsheets("./Downstream_analysis/Data/AT2_Ctrl_v_Silica.xlsx")
+Fibr_DEGs <- read_excel_allsheets("./Downstream_analysis/Data/Fibroblast_Cluster_Markers_Alv.xlsx")
+
+#Load NicheNet DB
+lr_network <- readRDS("./Downstream_analysis/NicheNetR/mouse_lr_network.rds")
+ligand_target_matrix <- readRDS("./Downstream_analysis/NicheNetR/ligand_target_matrix.rds")
+weighted_networks <- readRDS("./Downstream_analysis/NicheNetR/weighted_networks.rds")
+
+lr_network <- lr_network %>% distinct(from, to)
+
+# AT2, Fibr: Sfrp1, Spp1 - Upstream Ligands - NicheNetR
+
+# Ligand activities ####
+ligand_act <- list()
+for (i in c("AT2","Sfrp1","Spp1")) {
+  message(i)
+  # Look at X - define GOI:
+  if (i %in% c("Sfrp1","Spp1")) {
+    receiver = "Alv. Fibr"
+    geneset_oi <- Fibr_DEGs[[paste0(i,"+ Fibr")]] %>% dplyr::filter(abs(avg_log2FC) > 1) %>% 
+      dplyr::mutate(diff = abs(pct.1-pct.2)) %>% 
+      dplyr::filter(diff > 0.1) %>% dplyr::pull(gene) %>% unique()
+    geneset_oi <- geneset_oi %>% .[. %in% rownames(ligand_target_matrix)]
+    
+  } else {
+    receiver = "AT2"
+    geneset_oi <- AT2_DEGs$Silica %>% dplyr::filter(abs(avg_log2FC) > 1) %>% 
+      dplyr::mutate(diff = abs(pct.1-pct.2)) %>% 
+      dplyr::filter(diff > 0.1) %>% dplyr::pull(gene) %>% unique()
+    geneset_oi <- geneset_oi %>% .[. %in% rownames(ligand_target_matrix)]
+  }
+  
+  # Define Receiver: ####
+  if (i %in% c("Sfrp1","Spp1")) { # Fibroblasts:
+    Idents(seuratObj) <- "Manual_Anno_Lvl4"
+    receiver = "Alv. Fibr"
+    expressed_genes_receiver <- union(get_expressed_genes(paste0(i,"+ Fibr"), seuratObj, pct = 0.1), geneset_oi) %>% unique()
+    Idents(seuratObj) <- "Manual_Anno_Lvl3"
+  } else { # AT2:
+    Idents(seuratObj) <- "Manual_Anno_Lvl3"
+    receiver = "AT2"
+    expressed_genes_receiver <- union(get_expressed_genes(receiver, seuratObj, pct = 0.1), geneset_oi) %>% unique()
+  } 
+  
+  # Define Senders (consider all):
+  Idents(seuratObj) <- "Manual_Anno_Lvl3"
+  Cells <- seuratObj$Manual_Anno_Lvl3 %>% droplevels() %>% levels()
+  sender_celltypes <- Cells[Cells %notin% receiver]
+  
+  all_receptors <- unique(lr_network$to)  
+  expressed_receptors <- intersect(all_receptors, expressed_genes_receiver)
+  potential_ligands <- lr_network %>% filter(to %in% expressed_receptors) %>% pull(from) %>% unique()
+  
+  # Use lapply to get the expressed genes of every sender cell type separately here ####
+  list_expressed_genes_sender <- sender_celltypes %>% unique() %>% lapply(get_expressed_genes, seuratObj, 0.1)
+  expressed_genes_sender <- list_expressed_genes_sender %>% unlist() %>% unique()
+  potential_ligands_focused <- intersect(potential_ligands, expressed_genes_sender) 
+  
+  # And receiver ####
+  if (i %in% c("Sfrp1","Spp1")) { #Fibroblasts:
+    Idents(seuratObj) <- "Manual_Anno_Lvl4"
+    seurat_obj_receiver <- subset(seuratObj, idents = paste0(i,"+ Fibr"))
+    Idents(seuratObj) <- "Manual_Anno_Lvl3"
+  } else { #AT2:
+    seurat_obj_receiver <- subset(seuratObj, idents = "AT2")
+  }
+  
+  # Background genes
+  background_expressed_genes <- expressed_genes_receiver %>% .[. %in% rownames(ligand_target_matrix)]
+  
+  # ligand activity ####
+  ligand_activities <- predict_ligand_activities(geneset = geneset_oi,
+                                                 background_expressed_genes = background_expressed_genes,
+                                                 ligand_target_matrix = ligand_target_matrix,
+                                                 potential_ligands = potential_ligands_focused)
+  ligand_activities <- ligand_activities %>% arrange(-aupr_corrected) %>% dplyr::mutate(rank = rank(dplyr::desc(aupr_corrected)))
+  ligand_act[[paste0(i)]] <- ligand_activities
+}
+saveRDS(ligand_act,"./Downstream_analysis/NicheNetR/Fibr_AT2_ligand_act.rds")
+
+# Active targets ####
+
+for (i in c("AT2","Sfrp1","Spp1")) {
+  if (i %in% c("Sfrp1","Spp1")) {
+    receiver = "Alv. Fibr"
+    geneset_oi <- Fibr_DEGs[[paste0(i,"+ Fibr")]] %>% dplyr::filter(abs(avg_log2FC) > 1) %>% 
+      dplyr::mutate(diff = abs(pct.1-pct.2)) %>% 
+      dplyr::filter(diff > 0.1) %>% dplyr::pull(gene) %>% unique()
+    geneset_oi <- geneset_oi %>% .[. %in% rownames(ligand_target_matrix)]
+    
+  } else {
+    receiver = "AT2"
+    geneset_oi <- AT2_DEGs$Silica %>% dplyr::filter(abs(avg_log2FC) > 1) %>% 
+      dplyr::mutate(diff = abs(pct.1-pct.2)) %>% 
+      dplyr::filter(diff > 0.1) %>% dplyr::pull(gene) %>% unique()
+    geneset_oi <- geneset_oi %>% .[. %in% rownames(ligand_target_matrix)]
+  }
+  
+  ligand_activities <- ligand_act[[paste0(i)]]
+  best_upstream_ligands <- ligand_activities %>% top_n(25, aupr_corrected) %>% arrange(-aupr_corrected) %>% pull(test_ligand)
+  
+  active_ligand_target_links_df <- best_upstream_ligands %>%
+    lapply(get_weighted_ligand_target_links,
+           geneset = geneset_oi,
+           ligand_target_matrix = ligand_target_matrix,
+           n = 250) %>%
+    bind_rows() %>% drop_na()
+  
+  active_ligand_target_links <- prepare_ligand_target_visualization(
+    ligand_target_df = active_ligand_target_links_df,
+    ligand_target_matrix = ligand_target_matrix,
+    cutoff = 0.33) 
+  
+  order_ligands <- intersect(best_upstream_ligands, colnames(active_ligand_target_links)) %>% rev()
+  order_targets <- active_ligand_target_links_df$target %>% unique() %>% intersect(rownames(active_ligand_target_links))
+  
+  vis_ligand_target <- t(active_ligand_target_links[order_targets,order_ligands])
+}
+
+# DE Expression Priority
+
+#Load ligand activities
+ligand_act <- readRDS("./Downstream_analysis/NicheNetR/Fibr_AT2_ligand_act.rds")
+
+#Setup full seurat object, ensure annotations allow case-control comparison
+seuratObj_Full <- Merged
+seuratObj_Full$Manual_Anno_Lvl3 <- ifelse(as.character(seuratObj_Full$Manual_Anno_Lvl3) == "MoAM","TRAM", as.character(seuratObj_Full$Manual_Anno_Lvl3))
+seuratObj_Full$Manual_Anno_Lvl3 <- factor(seuratObj_Full$Manual_Anno_Lvl3)
+
+Drop <- table(seuratObj_Full$Manual_Anno_Lvl3, seuratObj_Full$Group) %>% as.data.frame() %>% 
+  dplyr::filter(Freq < 100) %>% dplyr::pull(Var1) %>% unique() %>% as.character()
+
+seuratObj_Full <- subset(seuratObj_Full, subset = Manual_Anno_Lvl3 %notin% Drop)
+seuratObj_Full$Manual_Anno_Lvl3 <- droplevels(seuratObj_Full$Manual_Anno_Lvl3)
+
+# Define senders
+list_expressed_genes_sender <- sender_celltypes %>% unique() %>% lapply(get_expressed_genes, seuratObj, 0.1)
+expressed_genes_sender <- list_expressed_genes_sender %>% unlist() %>% unique()
+
+#Generate information tables - calculations to prioritise ligands based on case-control analysis
+Prior_List <- list()
+for (i in c("AT2","Sfrp1","Spp1")) {
+  
+  # Define Receiver: ####
+  if (i %in% c("Sfrp1","Spp1")) { # Fibroblasts:
+    Idents(seuratObj) <- "Manual_Anno_Lvl4"
+    receiver = "Alv. Fibr"
+    expressed_genes_receiver <- union(get_expressed_genes(paste0(i,"+ Fibr"), seuratObj, pct = 0.1), geneset_oi) %>% unique()
+    Idents(seuratObj) <- "Manual_Anno_Lvl3"
+  } else { # AT2:
+    Idents(seuratObj) <- "Manual_Anno_Lvl3"
+    receiver = "AT2"
+    expressed_genes_receiver <- union(get_expressed_genes(receiver, seuratObj, pct = 0.1), geneset_oi) %>% unique()
+  } 
+  
+  all_ligands <- unique(lr_network$from)
+  all_receptors <- unique(lr_network$to)
+  
+  expressed_ligands <- intersect(all_ligands, expressed_genes_sender)
+  expressed_receptors <- intersect(all_receptors, expressed_genes_receiver)
+  
+  lr_network_filtered <-  lr_network %>% filter(from %in% expressed_ligands & to %in% expressed_receptors)
+  
+  sender_celltypes = seuratObj_Full$Manual_Anno_Lvl3 %>% unique() %>% as.character()
+  
+  info_tables <- generate_info_tables(seuratObj_Full,
+                                      celltype_colname = "Manual_Anno_Lvl3",
+                                      senders_oi = sender_celltypes,
+                                      receivers_oi = receiver,
+                                      lr_network = lr_network_filtered,
+                                      condition_colname = "Group",
+                                      condition_oi = "Silica",
+                                      condition_reference = "Ctrl",
+                                      scenario = "case_control")
+  
+  prior_table <- generate_prioritization_tables(info_tables$sender_receiver_info,
+                                                info_tables$sender_receiver_de,
+                                                ligand_activities,
+                                                info_tables$lr_condition_de,
+                                                scenario = "case_control")
+  Prior_List[[paste0(i)]] <- prior_table
+}
+saveRDS(Prior_List,"./Downstream_analysis/NicheNetR/Stroma_Top_Filtered_Ligands_Priors_Table.rds")
+
+Prior_List <- readRDS("./Downstream_analysis/NicheNetR/Stroma_Top_Filtered_Ligands_Priors_Table.rds")
+
+#Append additional information for later filtering
+Prior_List_Sub <- list()
+for (i in c("AT2","Sfrp1","Spp1")) {
+  
+  if (i %in% c("Sfrp1","Spp1")) {
+    receiver = "Alv. Fibr"
+    geneset_oi <- Fibr_DEGs[[paste0(i,"+ Fibr")]] %>% dplyr::filter(abs(avg_log2FC) > 1) %>% 
+      dplyr::mutate(diff = abs(pct.1-pct.2)) %>% 
+      dplyr::filter(diff > 0.1) %>% dplyr::pull(gene) %>% unique()
+    geneset_oi <- geneset_oi %>% .[. %in% rownames(ligand_target_matrix)]
+    
+  } else {
+    receiver = "AT2"
+    geneset_oi <- AT2_DEGs$Silica %>% dplyr::filter(abs(avg_log2FC) > 1) %>% 
+      dplyr::mutate(diff = abs(pct.1-pct.2)) %>% 
+      dplyr::filter(diff > 0.1) %>% dplyr::pull(gene) %>% unique()
+    geneset_oi <- geneset_oi %>% .[. %in% rownames(ligand_target_matrix)]
+  }
+  
+  ligand_activities <- ligand_act[[paste0(i)]]
+  best_upstream_ligands <- ligand_activities %>% top_n(nrow(.), aupr_corrected) %>% arrange(-aupr_corrected) %>% pull(test_ligand)
+  
+  active_ligand_target_links_df <- best_upstream_ligands %>%
+    lapply(get_weighted_ligand_target_links,
+           geneset = geneset_oi,
+           ligand_target_matrix = ligand_target_matrix,
+           n = 250) %>%
+    bind_rows() %>% drop_na()
+  
+  active_ligand_target_links <- prepare_ligand_target_visualization(
+    ligand_target_df = active_ligand_target_links_df,
+    ligand_target_matrix = ligand_target_matrix,
+    cutoff = 0.25) 
+  
+  best_upstream_ligands2 <- colnames(active_ligand_target_links)[which((1-as.numeric(colSums(as.data.frame(active_ligand_target_links) == 0)/nrow(active_ligand_target_links))) > 0.25)]
+  DB <- CellChat::CellChatDB.mouse$interaction
+  DB_lig <- str_split(DB$ligand.symbol,", ") %>% unlist() %>% unique()
+  best_upstream_ligands2 <- best_upstream_ligands2[best_upstream_ligands2 %in% DB_lig]
+  
+  prior_table <- Prior_List[[paste0(i)]]
+  prior_table$Top_Ligand <- ifelse(prior_table$ligand %in% best_upstream_ligands2, "Yes","No")
+  
+  prior_table$Complex <- paste0(prior_table$ligand,"_", prior_table$receptor)  
+  prior_table$Feasible_LR <- ifelse(prior_table$Complex %in% DB_Sep$Complex,"Yes","No")
+  prior_table$comm_type <- DB_Sep$annotation[match(prior_table$Complex, DB_Sep$Complex)]
+  
+  #prior_table2 <- prior_table[,c("sender","receiver","ligand","receptor","lfc_ligand","lfc_receptor","ligand_receptor_lfc_avg","activity","rank","prioritization_score","prioritization_rank","Top_Ligand","Complex","Feasible_LR")]
+  
+  Prior_List_Sub[[paste0(i)]] <- prior_table
+}
+
+#Colours for Circos
+Color_Lookup <- c("cDC1" = "#5599cc","cDC2" = "#7ab1cc","cMono" = "#97ccbc","IM" = "#659175","Mature DC" = "#5f779c",
+                  "TRAM" = "#99b39e","ncMono" = "#669492","pDC" = "#b1e4e6",#"TRAM" = "#3796ae"
+                  "Granulocytes" = "#859cd4", "Alv. Fibr" = "#8d1f45",
+                  "Ciliated" = "#9a5d93","Club" = "#ffb782","AT1"="#58508d","AT2"="#f08f85",
+                  "NK Cells"="#9969cf","NKT"="#d590d6","CD8+ T Cells"="#ffbfe5","CD4+ T Cells"="#ffdff8","T Reg Cells"="#b292d7","B Cells"="#311f48",
+                  "gCap"="#ff7c7c","aCap"="#f09c9a","Veins"="#dcb9b8"
+)
+
+#Do final filtering to select high confidence connections
+for (i in c("AT2","Sfrp1","Spp1")) {
+  
+  ligand_act <- readRDS("./Downstream_analysis/NicheNetR/Fibr_AT2_ligand_act.rds")
+  ligand_act2 <- ligand_act[[paste0(i)]]
+  
+  range01 <- function(x){(x-min(x))/(max(x)-min(x))}
+  ligand_act2$activity01 <- 1-range01(ligand_act2$aupr_corrected)
+  
+  prior_table <- Prior_List_Sub[[paste0(i)]]
+  prior_table$aupr_cor <- ligand_act2$activity01[match(prior_table$ligand,ligand_act2$test_ligand)]
+  prior_table2 <- prior_table[,c("sender","receiver","ligand","receptor","lfc_ligand","lfc_receptor","ligand_receptor_lfc_avg","activity","rank","prioritization_score","prioritization_rank","Top_Ligand","Complex","Feasible_LR","aupr_cor","comm_type")]
+  
+  Circos_Data <- prior_table[c(1:1000),] %>% dplyr::filter(Top_Ligand == "Yes" & Feasible_LR == "Yes") %>% 
+    dplyr::filter(lfc_ligand > 1 #& lfc_receptor > 0
+    ) %>% dplyr::filter(ligand_receptor_lfc_avg > 0) %>% dplyr::filter(comm_type == "Secreted Signaling") %>% dplyr::filter(pct_expressed_sender > 0.1)
+  
+  senders_receivers <- Circos_Data %>% select(sender, receiver) %>% unlist %>% unique %>% sort
+  celltype_colors <- Color_Lookup[names(Color_Lookup) %in% senders_receivers]
+  #celltype_colors <- unname(pals::alphabet(length(senders_receivers))) %>% magrittr::set_names(senders_receivers)
+  
+  p <- make_circos_lr(Circos_Data, colors_sender = celltype_colors, colors_receiver = celltype_colors,
+                      transparency = Circos_Data$aupr_cor, scale = F, separate_legend = T)
+  
+  pdf(paste0("./Downstream_analysis/Plots_Stroma/Circos_",i,".pdf"), width=6, height=6)
+  print(p$p_circos)
+  dev.off()
+  
+  pdf(paste0("./Downstream_analysis/Plots_Stroma/Circos_Legend_",i,"_Names_fix_later.pdf"), width=2, height=4)
+  print(p$p_legend)
+  dev.off()
+  
+}
+
+# Reviewer Comment:
+
+#Expression of regulating genes for different cell type signature in Silicosis
+
+Regulation <- list("Spp1_fibr" = c("Postn","Spp1","Tgfb2","Tgfb3","Csf2","Tnfsf9","Cd40lg","Rbp4","Shh","Tgfb1","Bmp6","Il1b","Il36g","Nampt","Osm","Tnf","Ifng","Il1a","Il6","Tnfsf12","Bmp4"),
+                   "Sfrp1_fibr" = c("Fgf2","Mdk","Nrg1","Postn","Spp1","Tgfb2","Tgfb3","Csf2","Clcf1","Gdf11","Cd40lg","Clcf1","Hbegf","Nrg1","Shh","Tgfb1","Bmp6","Inhbb","Il1b","Il36g","Nampt","Osm","Tnf","Tnfsf14","Ifng","Il1a","Il6","Inhba","Tgfb1","Tnfsf12","Bmp4"),
+                   "AT2" = c("Fgf1","Fgf10","Fgf2","Fgf7","Hgf","Mdk","Nrg1","Spp1","Tnfsf9","Fgf1","Nrg1","Il36g","Osm","Ifng","Il1a","Inhba"),
+                   "MoAM" = c("Il7","Mif","Spp1","Tgfb2","Csf2","Tnfsf9","Cd40lg","Gdf11","Mif","Tgfb1","Csf1","Nampt","Tnf","Ifng","Cd40lg","Plau","Tgfb1")
+)
+
+all_genes <- unique(unlist(Regulation)) %>% sort()
+gene_matrix <- sapply(Regulation, function(g) all_genes %in% g)
+gene_matrix <- t(gene_matrix)
+colnames(gene_matrix) <- all_genes
+
+df <- as.data.frame(gene_matrix) %>% rownames_to_column("cell") %>%
+  pivot_longer(.,c(2:ncol(.)), values_to = "V1", names_to = "gene") %>%
+  dplyr::mutate(order = c(1:nrow(.)))
+
+g <- DotPlot(Merged, group.by = "Manual_Anno_Lvl4", features = all_genes) +
+  scale_color_gradient2(low = '#448c82', mid = '#f0ebd7', high ='#c35e35', name = 'Average Expression') +
+  theme_pubr(legend = 'right', x.text.angle = 45, base_size = 10) +
+  labs(title = "Regulating Ligands - Cellular Sources", x='', y='')
+
+ggsave("./extra/ligand_expr_cells.pdf",g, width = 10, height=7, dpi=300)
+
+g <- ggplot(df, aes(x=gene, y=cell, fill=V1)) + geom_tile(colour="black") +
+  theme_void() + NoLegend() +
+  scale_fill_manual(values = c("white","black")) +
+  theme(axis.text = element_text(size=10),
+        axis.text.x = element_text(angle=45, hjust=1, vjust=1))
+
+ggsave("./extra/ligand_reg_cells.pdf",g, width = 10, height=1.5, dpi=300)
+
 ```
