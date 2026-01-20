@@ -1150,7 +1150,6 @@ for (i in c("Cluster 2","Cluster 3")) {
   background_expressed_genes <- expressed_genes_receiver %>% .[. %in% rownames(ligand_target_matrix)]
   
   # Define geneset: ####
-  
   geneset_oi <- clusters_gam[clusters_gam$Plot_Cluster == i,]$gene %>% unique()
   geneset_oi <- geneset_oi %>% .[. %in% rownames(ligand_target_matrix)]
   
